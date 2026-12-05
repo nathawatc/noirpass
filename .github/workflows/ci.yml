@@ -1,0 +1,250 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: noirpass-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  NOIRPASS_CI_CACHE: /tmp/ci-cache
+  NOIRPASS_CI_ARTIFACTS: /tmp/ci-artifacts
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -Eeuo pipefail {0}
+
+jobs:
+  archlinux:
+    name: Arch Linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    container:
+      image: archlinux:base-devel
+    env:
+      NOIRPASS_CI_USER: nobody
+      NOIRPASS_CI_HOME: /tmp/ci-home
+      CARGO_HOME: /tmp/ci-cache/cargo
+      CARGO_TARGET_DIR: /tmp/ci-cache/target
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Install dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            git \
+            rust \
+            capnproto \
+            clang \
+            openssl \
+            dbus \
+            gnupg \
+            procps-ng
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fingerprint container toolchain
+        id: env
+        run: |
+          toolchain_hash=$(
+            pacman -Q git rust capnproto clang openssl dbus gnupg procps-ng \
+              | sha256sum | cut -c1-16
+          )
+          echo "toolchain_hash=$toolchain_hash" >> "$GITHUB_OUTPUT"
+
+      # Pull requests restore main's cache without saving so they cannot evict it.
+      - name: Restore build cache
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.NOIRPASS_CI_CACHE }}
+          key: ci-v1-arch-x86_64-${{ steps.env.outputs.toolchain_hash }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            ci-v1-arch-x86_64-${{ steps.env.outputs.toolchain_hash }}-${{ hashFiles('Cargo.lock') }}-
+            ci-v1-arch-x86_64-${{ steps.env.outputs.toolchain_hash }}-
+
+      - name: Prepare non-root build environment
+        id: prep
+        run: |
+          ci_uid=$(id -u "$NOIRPASS_CI_USER")
+          ci_gid=$(id -g "$NOIRPASS_CI_USER")
+          echo "NOIRPASS_CI_UID=$ci_uid" >> "$GITHUB_ENV"
+          echo "NOIRPASS_CI_GID=$ci_gid" >> "$GITHUB_ENV"
+          install -d -m 0755 -o "$ci_uid" -g "$ci_gid" \
+            "$NOIRPASS_CI_CACHE" \
+            "$CARGO_HOME" \
+            "$CARGO_TARGET_DIR" \
+            "$NOIRPASS_CI_ARTIFACTS/archlinux"
+          install -d -m 0700 -o "$ci_uid" -g "$ci_gid" "$NOIRPASS_CI_HOME"
+          chown -R "$ci_uid:$ci_gid" "$NOIRPASS_CI_CACHE"
+          git config --system --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Show toolchain and versions
+        run: |
+          {
+            printf 'effective test identity: '
+            setpriv --reuid="$NOIRPASS_CI_UID" --regid="$NOIRPASS_CI_GID" --init-groups id
+            printf '\n'
+            rustc --version
+            cargo --version
+            cargo fmt --version
+            cargo clippy --version
+            dbus-daemon --version
+            gpg --version | head -n 2
+            pacman -Q git rust capnproto clang openssl dbus gnupg procps-ng
+          } 2>&1 | tee "$NOIRPASS_CI_ARTIFACTS/archlinux/toolchain.txt"
+
+      - name: Check formatting
+        run: |
+          setpriv --reuid="$NOIRPASS_CI_UID" --regid="$NOIRPASS_CI_GID" --init-groups \
+            env HOME="$NOIRPASS_CI_HOME" \
+            cargo fmt --check \
+            2>&1 | tee "$NOIRPASS_CI_ARTIFACTS/archlinux/fmt.log"
+
+      - name: Run Clippy
+        run: |
+          setpriv --reuid="$NOIRPASS_CI_UID" --regid="$NOIRPASS_CI_GID" --init-groups \
+            env HOME="$NOIRPASS_CI_HOME" \
+            cargo clippy --all-targets -- -D warnings \
+            2>&1 | tee "$NOIRPASS_CI_ARTIFACTS/archlinux/clippy.log"
+
+      - name: Run tests as non-root
+        run: |
+          test "$(setpriv --reuid="$NOIRPASS_CI_UID" --regid="$NOIRPASS_CI_GID" --init-groups id -u)" != 0
+          setpriv --reuid="$NOIRPASS_CI_UID" --regid="$NOIRPASS_CI_GID" --init-groups \
+            env HOME="$NOIRPASS_CI_HOME" \
+            cargo test \
+            2>&1 | tee "$NOIRPASS_CI_ARTIFACTS/archlinux/test.log"
+
+      - name: Build release binary
+        run: |
+          setpriv --reuid="$NOIRPASS_CI_UID" --regid="$NOIRPASS_CI_GID" --init-groups \
+            env HOME="$NOIRPASS_CI_HOME" \
+            cargo build --release \
+            2>&1 | tee "$NOIRPASS_CI_ARTIFACTS/archlinux/build-release.log"
+
+      - name: Upload failure diagnostics
+        if: failure()
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-archlinux
+          path: ${{ env.NOIRPASS_CI_ARTIFACTS }}/archlinux
+          if-no-files-found: warn
+          overwrite: true
+          retention-days: 7
+
+      - name: Save build cache on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.NOIRPASS_CI_CACHE }}
+          key: ci-v1-arch-x86_64-${{ steps.env.outputs.toolchain_hash }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+
+  nix:
+    name: Nix / Package verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            access-tokens = github.com=${{ secrets.GITHUB_TOKEN }}
+            trusted-users = root runner
+
+      - name: Fingerprint Nix toolchain
+        id: env
+        run: |
+          toolchain_hash=$(
+            {
+              nix --version
+              sha256sum flake.lock
+            } | sha256sum | cut -c1-16
+          )
+          echo "toolchain_hash=$toolchain_hash" >> "$GITHUB_OUTPUT"
+
+      # Pull requests restore main's cache without saving so they cannot evict it.
+      - name: Restore Nix binary cache
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.NOIRPASS_CI_CACHE }}/nix
+          key: ci-v1-nix-x86_64-${{ steps.env.outputs.toolchain_hash }}-${{ hashFiles('Cargo.lock', 'flake.lock', 'flake.nix') }}-${{ github.sha }}
+          restore-keys: |
+            ci-v1-nix-x86_64-${{ steps.env.outputs.toolchain_hash }}-${{ hashFiles('Cargo.lock', 'flake.lock', 'flake.nix') }}-
+            ci-v1-nix-x86_64-${{ steps.env.outputs.toolchain_hash }}-
+
+      - name: Prepare Nix build environment
+        run: |
+          mkdir -p "$NOIRPASS_CI_CACHE/nix" "$NOIRPASS_CI_ARTIFACTS/nix"
+          chmod -R a+rX "$NOIRPASS_CI_CACHE/nix"
+          if [[ -f "$NOIRPASS_CI_CACHE/nix/nix-cache-info" ]]; then
+            echo "NIX_CONFIG=extra-substituters = file://$NOIRPASS_CI_CACHE/nix?trusted=1" >> "$GITHUB_ENV"
+          fi
+
+      - name: Show Nix runtime versions
+        run: |
+          {
+            nix --version
+            git --version
+          } 2>&1 | tee "$NOIRPASS_CI_ARTIFACTS/nix/versions.txt"
+
+      - name: Evaluate both Linux systems
+        run: |
+          nix flake check \
+            --no-update-lock-file \
+            --no-build \
+            --all-systems \
+            2>&1 | tee "$NOIRPASS_CI_ARTIFACTS/nix/flake-check.log"
+
+      - name: Build, test, and verify x86_64 package installation
+        run: |
+          nix build \
+            --no-update-lock-file \
+            --max-jobs auto \
+            --print-build-logs \
+            --out-link /tmp/result \
+            .#checks.x86_64-linux.package \
+            2>&1 | tee "$NOIRPASS_CI_ARTIFACTS/nix/package.log"
+          if grep -rn "/usr/bin/noirpass" /tmp/result/share/; then
+            echo "Found unsubstituted /usr/bin/noirpass in /tmp/result/share/" >&2
+            exit 1
+          fi
+
+      - name: Populate Nix binary cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          nix copy --to "file://$NOIRPASS_CI_CACHE/nix" /tmp/result \
+            2>&1 | tee "$NOIRPASS_CI_ARTIFACTS/nix/nix-cache.log"
+
+      - name: Upload Nix failure diagnostics
+        if: failure()
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-nix
+          path: ${{ env.NOIRPASS_CI_ARTIFACTS }}/nix
+          if-no-files-found: warn
+          overwrite: true
+          retention-days: 7
+
+      - name: Save Nix binary cache on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.NOIRPASS_CI_CACHE }}/nix
+          key: ci-v1-nix-x86_64-${{ steps.env.outputs.toolchain_hash }}-${{ hashFiles('Cargo.lock', 'flake.lock', 'flake.nix') }}-${{ github.sha }}
